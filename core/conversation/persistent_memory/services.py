@@ -1,3 +1,5 @@
+# File: core/conversation/persistent_memory/services.py
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -42,11 +44,20 @@ class TopicClassifier:
         candidates.sort(key=lambda item: item.final_score, reverse=True)
         return candidates
 
-    def classify(self, user_message: str, topics: list[TopicRecord], current_topic_id: int | None = None) -> tuple[TopicCandidate | None, list[TopicCandidate]]:
+    def classify(
+        self,
+        user_message: str,
+        topics: list[TopicRecord],
+        current_topic_id: int | None = None,
+        *,
+        continue_current_topic: bool = False,
+    ) -> tuple[TopicCandidate | None, list[TopicCandidate]]:
         candidates = self.rank_topics(user_message, topics, current_topic_id=current_topic_id)
         if not candidates:
             return None, []
-        if current_topic_id is not None and (_looks_like_topic_mutation(user_message) or _looks_like_topic_enrichment(user_message)):
+        if current_topic_id is not None and (
+            continue_current_topic or _looks_like_topic_mutation(user_message) or _looks_like_topic_enrichment(user_message)
+        ):
             for candidate in candidates:
                 if candidate.topic.id == current_topic_id:
                     return candidate, candidates

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from enum import StrEnum
 
 _SMALL_TALK = re.compile(
     r"^\s*(?:hi|hello|hey|yo|good\s+(?:morning|afternoon|evening|night)|morning|evening|thanks?|thank\s+you|"
@@ -20,6 +21,16 @@ _CODE_REQUEST = re.compile(
     r"al\s+code|business\s+central|api\s+call|endpoint|json\s+schema)\b",
     re.IGNORECASE,
 )
+
+class TurnRelationship(StrEnum):
+    NEW_REQUEST = "new_request"
+    FOLLOW_UP = "follow_up"
+    CONTINUE_TASK = "continue_task"
+    UNKNOWN = "unknown"
+
+    @property
+    def continues_topic(self) -> bool:
+        return self in {self.FOLLOW_UP, self.CONTINUE_TASK}
 
 
 def is_small_talk(text: str) -> bool:

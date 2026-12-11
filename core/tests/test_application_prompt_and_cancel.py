@@ -12,6 +12,7 @@ from core.application.contracts import ActionSuggestion, IrisMessage, IrisStatus
 from core.application.service import IrisApplication
 from core.assistant.coordinator import AssistantCoordinator, CoordinatorTurn
 from core.assistant.prompting import PromptRequest, PromptType
+from core.assistant.request_kinds import TurnRelationship
 from core.conversation.session import ConversationSession
 from core.llm.ollama_client import OllamaClientError
 
@@ -59,10 +60,14 @@ class _ActionExecutorStub:
 class _CoordinatorStub:
     def __init__(self) -> None:
         self.respond_calls = 0
+        self.relationship = TurnRelationship.UNKNOWN
 
-    def respond_detailed(self, *_args, **_kwargs) -> CoordinatorTurn:
+    def resolve_turn_relationship(self, *_args) -> TurnRelationship:
+        return self.relationship
+
+    def respond_detailed(self, *_args, relationship=TurnRelationship.UNKNOWN, **_kwargs) -> CoordinatorTurn:
         self.respond_calls = self.respond_calls + 1
-        return CoordinatorTurn(text="ok")
+        return CoordinatorTurn(text="ok", relationship=relationship)
 
     def summarize_for_chat(self, **_kwargs) -> str:
         return "short conversational summary"
@@ -407,6 +412,7 @@ class IrisApplicationPromptAndCancelTests(unittest.TestCase):
         app = self._build_app()
 
         first = app.process_message("tell me about platypus")
+        app.coordinator.relationship = TurnRelationship.FOLLOW_UP
         second = app.process_message("Tell me more about its venom")
 
         self.assertIsNotNone(first.topic)
@@ -414,6 +420,23 @@ class IrisApplicationPromptAndCancelTests(unittest.TestCase):
         self.assertEqual(first.topic.relationship, "new_topic")
         self.assertEqual(second.topic.relationship, "continue")
         self.assertEqual(first.topic.id, second.topic.id)
+
+    def test_follow_up_with_more_rows_keeps_the_topic_and_details_title(self) -> None:
+        rows = "3,Explore {venue}\n4,Meet at {venue}"
+        for follow_up in (f"How about these\n\n{rows}", "More", f"These now\n\n{rows}", rows):
+            with self.subTest(follow_up=follow_up):
+                app = self._build_app()
+                first = app.process_message("Rewrite these venue listings")
+                app.coordinator.relationship = TurnRelationship.CONTINUE_TASK
+                search = _SearchCaptureHandler(result=True)
+                app.search_handler = search
+
+                second = app.process_message(follow_up)
+
+                self.assertEqual(search.calls, 0)
+                self.assertEqual(second.topic.id, first.topic.id)
+                self.assertEqual(second.topic.relationship, "continue")
+                self.assertEqual(second.details.title, first.details.title)
 
     def test_process_message_sets_new_topic_for_new_subject(self) -> None:
         app = self._build_app()

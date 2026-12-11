@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.market.etrade import EtradeHoldings
 from core.market.criteria import evaluate, facts_from
@@ -389,7 +390,7 @@ class MarketResearchTests(unittest.TestCase):
 
         def handler(request: httpx.Request) -> httpx.Response:
             if "page_token" in request.url.params:
-                return httpx.Response(429)
+                return httpx.Response(503)
             return httpx.Response(200, json={"bars": {"AAPL": [{"c": 1, "v": 1}]}, "next_page_token": "next"})
 
         class Secrets:
@@ -400,8 +401,62 @@ class MarketResearchTests(unittest.TestCase):
         seen: list[tuple[str, str]] = []
         self.assertEqual(source.daily(["AAPL"], 200, on_progress=lambda text, role: seen.append((text, role))), {})
         self.assertEqual(seen[0][1], "error")
-        self.assertIn("HTTP 429", seen[0][0])
+        self.assertIn("HTTP 503", seen[0][0])
         self.assertEqual(seen[1], ("Daily bars 1 of 1.", "progress"))
+
+    def test_rate_limited_bars_retry_the_same_page(self) -> None:
+        import httpx
+
+        from core.market.adapters import AlpacaBars
+
+        pages: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            pages.append(request.url.params.get("page_token", ""))
+            if len(pages) == 1:
+                return httpx.Response(200, json={"bars": {"AAPL": [{"c": 1, "v": 1}]}, "next_page_token": "next"})
+            if len(pages) == 2:
+                return httpx.Response(429, headers={"X-RateLimit-Reset": "105"})
+            return httpx.Response(200, json={"bars": {"AAPL": [{"c": 2, "v": 1}]}})
+
+        secrets = {"alpaca:key": "key", "alpaca:secret": "secret"}
+        source = AlpacaBars(secrets, httpx.MockTransport(handler))
+        seen: list[tuple[str, str]] = []
+        with patch("core.market.adapters.sleep") as wait, patch("core.market.adapters.time", return_value=100):
+            found = source.daily(["AAPL"], 200, on_progress=lambda text, role: seen.append((text, role)))
+
+        wait.assert_called_once_with(6.0)
+        self.assertEqual(pages, ["", "next", "next"])
+        self.assertEqual(found["AAPL"], [Bar(1, 1), Bar(2, 1)])
+        self.assertTrue(all(role == "progress" for _, role in seen))
+
+    def test_persistent_bars_rate_limit_preserves_saved_market_results(self) -> None:
+        import httpx
+
+        from core.market.adapters import AlpacaBars
+        from core.scheduler.jobs import market_morning
+
+        tool = research(self.root, ["AAPL"], {"AAPL": quote("AAPL")})
+        self.assertTrue(tool.refresh().ok)
+        saved = tool.store.runs_path.read_bytes()
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request.url)
+            return httpx.Response(429, headers={"Retry-After": "10"})
+
+        secrets = {"alpaca:key": "key", "alpaca:secret": "secret"}
+        tool.sources.bars = AlpacaBars(secrets, httpx.MockTransport(handler))
+        with patch("core.market.adapters.sleep") as wait:
+            result = market_morning(tool)({})
+
+        wait.assert_called_once_with(10.0)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.notify)
+        self.assertIn("HTTP 429", result.summary)
+        self.assertEqual(result.data["problems"], [result.summary])
+        self.assertEqual(tool.store.runs_path.read_bytes(), saved)
 
     def test_bars_ask_alpaca_for_class_shares_with_a_dot(self) -> None:
         import httpx

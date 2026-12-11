@@ -89,6 +89,10 @@ class MarketReport:
     problems: tuple[str, ...] = ()
 
 
+class BarsRateLimited(RuntimeError):
+    pass
+
+
 class ListingsSource(Protocol):
     def symbols(self) -> list[str]: ...
 

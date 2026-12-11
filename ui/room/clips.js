@@ -290,6 +290,16 @@ export function createClips(ctx) {
     return c;
   }
 
+  function monotoneTurn(yaws) {
+    const net = yaws[yaws.length - 1] - yaws[0];
+    const sign = Math.sign(net) || 1;
+    let reached = 0;
+    return yaws.map((y) => {
+      reached = Math.min(Math.abs(net), Math.max(reached, sign * (y - yaws[0])));
+      return yaws[0] + sign * reached;
+    });
+  }
+
   function smoothSeries(values, radius) {
     return values.map((_, i) => {
       let sum = 0;
@@ -350,7 +360,7 @@ export function createClips(ctx) {
     };
     const fx = fix(sx, xs);
     const fz = fix(sz, zs);
-    const fy = fix(sy, yaws);
+    const fy = monotoneTurn(fix(sy, yaws));
     const scale = findBone('CC_Base_BoneRoot').parent.getWorldScale(new THREE.Vector3()).x;
     const newPos = new Float32Array(n * 3);
     const newRot = new Float32Array(n * 4);

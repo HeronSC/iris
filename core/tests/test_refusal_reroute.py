@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import unittest
+from types import SimpleNamespace
 
+from core.assistant.coordinator import AssistantCoordinator
+from core.assistant.request_kinds import TurnRelationship
 from core.assistant.uncensored_command import UncensoredCommandHandler
 from core.llm.models import ChatMessage, LLMRequest, LLMResponse, ToolCall, ToolSpec
 from core.llm.refusal import looks_like_refusal
@@ -27,6 +31,8 @@ class FakeClient:
 
     def chat(self, request: LLMRequest) -> LLMResponse:
         self.requests.append(request)
+        if request.task == "intent" and isinstance(request.format, dict):
+            return LLMResponse(content='{"relationship": "continue_task"}')
         if request.model == PRIMARY and self.tool_call:
             return LLMResponse(content="", tool_calls=(ToolCall(name="search", arguments={}),))
         return LLMResponse(content=self._body(request.model))
@@ -133,6 +139,35 @@ class RerouteTests(unittest.TestCase):
         response = router.chat(graph_request())
         self.assertTrue(response.tool_calls)
         self.assertEqual(client.models_used, [PRIMARY])
+
+    def test_coordinator_sends_the_original_editing_request_with_a_follow_up(self) -> None:
+        original = "Rewrite each venue listing for a family audience. Keep the CSV columns and {venue} placeholder."
+        earlier_answer = "2,Visit {venue} with a friend"
+        follow_up = "3,Explore {venue} after dark\n4,Open C:\\drafts\\venues.csv at {venue}"
+        for forced in (False, True):
+            with self.subTest(forced=forced):
+                client = FakeClient()
+                router = ModelRouter(client, routes())
+                if forced:
+                    router.force_model = TARGET
+                memory = SimpleNamespace(get_active_preferences=list, get_knowledge_areas=list)
+                coordinator = AssistantCoordinator("Iris", memory, {}, router)
+                coordinator.session.add_message("user", original)
+                coordinator.session.add_message("assistant", earlier_answer)
+
+                turn = coordinator.respond_detailed(follow_up)
+
+                self.assertEqual(turn.relationship, TurnRelationship.CONTINUE_TASK)
+                self.assertEqual(client.models_used, [PRIMARY, TARGET] if forced else [PRIMARY, PRIMARY, TARGET])
+                intent = json.loads(client.requests[0].messages[-1].content)
+                self.assertEqual(intent["latest_user_message"], follow_up)
+                self.assertEqual(intent["recent_conversation"][0]["content"], original)
+                for request in client.requests[1:]:
+                    self.assertEqual(
+                        [(message.role, message.content) for message in request.messages[1:]],
+                        [("user", original), ("assistant", earlier_answer), ("user", follow_up)],
+                    )
+                self.assertIn("apply the same instructions and output format", client.requests[-1].messages[0].content)
 
     def test_no_reroute_for_other_tasks_or_structured_output(self) -> None:
         for request in (

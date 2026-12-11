@@ -15,7 +15,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from core.actions.models import ActionRequest
-from core.assistant.request_kinds import is_code_request, is_small_talk
+from core.assistant.request_kinds import TurnRelationship, is_code_request, is_small_talk
 from core.llm.models import ChatMessage, LLMRequest, LLMResponse, ToolSpec
 from core.llm.ollama_client import OllamaClientError
 from core.permissions.models import PermissionLevel, PermissionRequest
@@ -38,6 +38,7 @@ class AgentState(TypedDict, total=False):
     user_message: str
     project_id: str | None
     kind: str
+    relationship: str
     parser: dict[str, Any]
     tool_calls: list[dict[str, Any]]
     tool_results: list[dict[str, Any]]
@@ -145,6 +146,7 @@ class IrisAgent:
         project_id: str | None = None,
         on_delta: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        relationship: TurnRelationship = TurnRelationship.UNKNOWN,
     ) -> AgentResult:
         with self._lock:
             self._turn = {"on_delta": on_delta, "cancel_event": cancel_event}
@@ -152,6 +154,7 @@ class IrisAgent:
                 "user_message": user_message,
                 "project_id": project_id,
                 "kind": "",
+                "relationship": relationship.value,
                 "parser": {},
                 "tool_calls": [],
                 "tool_results": [],
@@ -207,6 +210,8 @@ class IrisAgent:
         return {"configurable": {"thread_id": f"session-{session_id}"}}
 
     def _classify(self, state: AgentState) -> dict[str, Any]:
+        if state.get("relationship") == TurnRelationship.CONTINUE_TASK:
+            return {"kind": "continue_task", "parser": {}}
         text = state["user_message"]
         parser = self.coordinator.parse_request(text)
         if parser.get("requires_tool") and parser.get("intent") in {"read_file", "count_files", "find_files", "select_pending_result"}:
@@ -224,7 +229,7 @@ class IrisAgent:
         kind = state.get("kind")
         if kind == "file_op":
             return "file_ops"
-        if kind in {"small_talk", "code"}:
+        if kind in {"small_talk", "code", "continue_task"}:
             return "answer"
         return "plan"
 
@@ -245,7 +250,11 @@ class IrisAgent:
         context_block = str(prepared.get("context_block") or "").strip()
         if context_block:
             system_prompt = f"{system_prompt}\n\n{context_block}"
-        messages = [ChatMessage(role="system", content=system_prompt), ChatMessage(role="user", content=prepared["user_prompt"])]
+        messages = [
+            ChatMessage(role="system", content=system_prompt),
+            *prepared.get("history", ()),
+            ChatMessage(role="user", content=prepared["user_prompt"]),
+        ]
         for result in state.get("tool_results") or []:
             messages.append(ChatMessage(role="tool", content=str(result.get("message", ""))[:4000], tool_name=str(result.get("name", ""))))
         request = LLMRequest(messages=tuple(messages), tools=tools, task="chat")
@@ -375,9 +384,18 @@ class IrisAgent:
             )
             return {"answer": text}
         prepared = self.coordinator.prepare_turn(state["user_message"], state.get("project_id"))
-        request = LLMRequest.from_prompts(prepared["system_prompt"], prepared["user_prompt"], task="code" if state.get("kind") == "code" else "chat")
-        if state.get("kind") == "code":
-            request = LLMRequest.from_prompts(prepared["system_prompt"] + "\n\n" + self.coordinator.code_guidance(), prepared["user_prompt"], task="code")
+        system_prompt = prepared["system_prompt"]
+        task = "code" if state.get("kind") == "code" else "chat"
+        if task == "code":
+            system_prompt += "\n\n" + self.coordinator.code_guidance()
+        request = LLMRequest(
+            messages=(
+                ChatMessage(role="system", content=system_prompt),
+                *prepared.get("history", ()),
+                ChatMessage(role="user", content=prepared["user_prompt"]),
+            ),
+            task=task,
+        )
         response = self._chat(request, stream=True)
         text = self.coordinator.complete_turn(prepared, response.content.strip(), selected_tool=None, tool_arguments={}, tool_status={"status": "skipped"})
         return {"answer": text, "resolved_by": "model"}
@@ -427,8 +445,11 @@ class IrisAgent:
             if isinstance(response, LLMResponse):
                 return response
         system_prompt = next((message.content for message in request.messages if message.role == "system"), "")
-        user_prompt = next((message.content for message in reversed(request.messages) if message.role == "user"), "")
-        text = client.generate(system_prompt, user_prompt, task=request.task)
+        conversation = [message for message in request.messages if message.role in {"user", "assistant"}]
+        if len(conversation) > 1:
+            history = "\n".join(f"- {message.role}: {message.content}" for message in conversation[:-1])
+            system_prompt += f"\n\nRecent conversation:\n{history}"
+        text = client.generate(system_prompt, conversation[-1].content if conversation else "", task=request.task)
         return LLMResponse(content=str(text or "").strip())
 
     def _run_tool(self, name: str, arguments: dict[str, Any], user_message: str) -> dict[str, Any]:

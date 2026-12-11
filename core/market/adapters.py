@@ -5,16 +5,19 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from time import sleep, time
 
 import httpx
 
-from core.market.models import AccountRead, Bar, Headline, Holding, Quote
+from core.market.models import AccountRead, Bar, BarsRateLimited, Headline, Holding, Quote
 from core.market.symbols import normalize_symbol
 
 US_EXCHANGES = {"NYSE", "NASDAQ", "AMEX", "ARCA", "NYSEARCA", "BATS"}
 ALPACA_TRADING_HOSTS = ("api.alpaca.markets", "paper-api.alpaca.markets")
 YAHOO_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+ALPACA_RETRY_LIMIT_SECONDS = 65.0
 
 Reporter = Callable[[str, str], None]
 
@@ -104,7 +107,7 @@ class AlpacaBars:
         with httpx.Client(timeout=30.0, headers=headers, transport=self.transport) as client:
             for index in range(0, len(symbols), 100):
                 chunk = symbols[index : index + 100]
-                rows_by_symbol, problem = self._chunk(client, chunk, start)
+                rows_by_symbol, problem = self._chunk(client, chunk, start, on_progress)
                 if problem:
                     _say(on_progress, f"Daily bars for {chunk[0]} to {chunk[-1]} ({len(chunk)} symbols) failed: {problem}. Those symbols are skipped.", "error")
                 for symbol, rows in rows_by_symbol.items():
@@ -114,7 +117,7 @@ class AlpacaBars:
                     _say(on_progress, f"Daily bars {done} of {len(symbols)}.")
         return found
 
-    def _chunk(self, client: httpx.Client, chunk: list[str], start: str) -> tuple[dict[str, list[Bar]], str]:
+    def _chunk(self, client: httpx.Client, chunk: list[str], start: str, on_progress: Reporter | None) -> tuple[dict[str, list[Bar]], str]:
         found: dict[str, list[Bar]] = {}
         page = None
         while True:
@@ -122,7 +125,7 @@ class AlpacaBars:
             if page:
                 params["page_token"] = page
             try:
-                response = client.get("https://data.alpaca.markets/v2/stocks/bars", params=params)
+                response = self._get_page(client, params, on_progress)
                 if response.status_code >= 400:
                     return {}, f"HTTP {response.status_code}"
                 payload = response.json() or {}
@@ -145,6 +148,35 @@ class AlpacaBars:
             page = payload.get("next_page_token")
             if not page:
                 return found, ""
+
+    def _get_page(self, client: httpx.Client, params: dict[str, str | int], on_progress: Reporter | None) -> httpx.Response:
+        url = "https://data.alpaca.markets/v2/stocks/bars"
+        response = client.get(url, params=params)
+        if response.status_code != 429:
+            return response
+        delay = self._retry_delay(response)
+        if delay <= ALPACA_RETRY_LIMIT_SECONDS:
+            _say(on_progress, f"Alpaca rate limit reached. Retrying daily bars in {delay:.0f} seconds.")
+            sleep(delay)
+            response = client.get(url, params=params)
+            if response.status_code != 429:
+                return response
+        raise BarsRateLimited("Alpaca rate-limited daily bars (HTTP 429). Previous market results are still available if a refresh succeeded earlier.")
+
+    @staticmethod
+    def _retry_delay(response: httpx.Response) -> float:
+        retry_after = response.headers.get("Retry-After", "")
+        if retry_after.isascii() and retry_after.isdecimal():
+            return float(int(retry_after))
+        if retry_after:
+            try:
+                return max(1.0, parsedate_to_datetime(retry_after).timestamp() - time())
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+        reset = response.headers.get("X-RateLimit-Reset", "")
+        if reset.isascii() and reset.isdecimal():
+            return max(1.0, int(reset) - time() + 1.0)
+        return 60.0
 
 
 class YahooQuotes:

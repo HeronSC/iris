@@ -10,7 +10,7 @@ from typing import Any
 
 from core.market.criteria import PROFILE_IDS, evaluate, facts_from, passes_price_volume, security_class
 from core.market.headlines import adjust, tag_headlines
-from core.market.models import AccountRead, Headline, MarketReport, Quote, RankedName, Sources
+from core.market.models import AccountRead, BarsRateLimited, Headline, MarketReport, Quote, RankedName, Sources
 from core.market.report import company_name, render
 from core.market.store import MarketStore
 from core.market.symbols import normalize_symbol
@@ -67,7 +67,12 @@ class MarketResearch:
             step(problem, "error")
             return MarketReport(False, problem, problem, problem, target)
         step(f"Listed {len(symbols)} symbols. Loading daily bars.")
-        bars = self.sources.bars.daily(symbols, self.sources.history_days, on_progress=step)
+        try:
+            bars = self.sources.bars.daily(symbols, self.sources.history_days, on_progress=step)
+        except BarsRateLimited as error:
+            problem = str(error)
+            step(problem, "error")
+            return MarketReport(False, problem, problem, problem, target)
         if not bars:
             problem = "No daily bars came back from Alpaca, so nothing can be screened."
             step(problem, "error")

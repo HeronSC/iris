@@ -237,17 +237,39 @@ export function createLocomotion(ctx) {
     return false;
   }
 
+  function turnYawAt(rm, t) {
+    return rm.interp.evaluate(Math.min(rm.end, Math.max(rm.start, t)))[1];
+  }
+
+  function turnStart(rm, need) {
+    const end = turnYawAt(rm, rm.end);
+    if (Math.abs(end - turnYawAt(rm, rm.start)) <= need + 1e-3) return rm.start;
+    let lo = rm.start;
+    let hi = rm.end;
+    for (let i = 0; i < 24; i++) {
+      const mid = (lo + hi) / 2;
+      if (Math.abs(end - turnYawAt(rm, mid)) > need) lo = mid;
+      else hi = mid;
+    }
+    return lo;
+  }
+
   function playTurn(angle, next, stepAllowed = false) {
-    const pool = isWalkLoop(next) ? [turns.around, turns.aroundRight] : stepAllowed ? [turns.standingAround, turns.standingAroundLeft] : [];
-    const arounds = pool.filter((n) => presets.get(n)?.rootMotion);
-    const around = Math.abs(angle) > THREE.MathUtils.degToRad(140) ? arounds.find((n) => Math.sign(presets.get(n).rootMotion.yaw) === Math.sign(angle)) : null;
-    const backs = next === 'home' ? [turns.back, turns.backRight].filter((n) => presets.get(n)?.rootMotion) : [];
-    const back = backs.find((n) => Math.sign(presets.get(n).rootMotion.yaw) === Math.sign(angle));
-    const name = around || back || (angle > 0 ? turns.left : turns.right);
-    const preset = presets.get(name);
-    if (!preset || !preset.rootMotion) return false;
-    const warp = THREE.MathUtils.clamp(angle / preset.rootMotion.yaw, 0.4, 2.2);
-    ctx.startClip(name, preset.clip, { loop: false, next, fade: 0.3 });
+    const arounds = isWalkLoop(next) ? [turns.around, turns.aroundRight] : stepAllowed ? [turns.standingAround, turns.standingAroundLeft] : [];
+    const backs = next === 'home' ? [turns.back, turns.backRight] : [];
+    const need = Math.abs(angle);
+    const sweep = (n) => Math.abs(presets.get(n).rootMotion.yaw);
+    const usable = (names) => names.filter((n) => presets.get(n)?.rootMotion && Math.sign(presets.get(n).rootMotion.yaw) === Math.sign(angle)).sort((a, b) => sweep(a) - sweep(b));
+    const covering = (names) => usable(names).find((n) => sweep(n) >= need - 1e-3) || null;
+    const all = [...backs, turns.left, turns.right, ...arounds];
+    const name = covering(backs) || covering(all) || usable(all).pop();
+    const preset = name && presets.get(name);
+    if (!preset) return false;
+    const rm = preset.rootMotion;
+    const from = turnStart(rm, need);
+    const remaining = Math.abs(turnYawAt(rm, rm.end) - turnYawAt(rm, from));
+    const warp = THREE.MathUtils.clamp(need / Math.max(remaining, 1e-6), 0.4, 2.2);
+    ctx.startClip(name, preset.clip, { loop: false, next, fade: 0.3, from });
     turnState.set(motion.current, { warp, startYaw: rig.rotation.y });
     return true;
   }

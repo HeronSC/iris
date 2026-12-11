@@ -102,6 +102,15 @@ class MemoryServiceTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(len(self.service.list_topics()), 1)
 
+    def test_follow_up_with_more_examples_reuses_current_topic(self) -> None:
+        first = self._turn("c1", "Rewrite each venue listing for a family audience while preserving CSV format")
+        follow_up = self.service.prepare_user_turn(
+            "c1", None, "3,Explore {venue} after dark\n4,Meet at {venue}", continue_current_topic=True
+        )
+
+        self.assertEqual(first, follow_up.topic_id)
+        self.assertEqual(len(self.service.list_topics()), 1)
+
     def test_merge_moves_messages_and_archives_source(self) -> None:
         keep = self._turn("c1", "plan a trip to tasmania in march", "Sure, March is autumn there.")
         dupe = self._turn("c2", "help me organise a fishing weekend on the lake", "Happy to.")

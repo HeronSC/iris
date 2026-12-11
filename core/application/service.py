@@ -72,6 +72,7 @@ from core.assistant.market_command import PROFILE_BUTTONS, MarketCommandHandler
 from core.assistant.schedule_command import ScheduleCommandHandler
 from core.assistant.pending_action_manager import PendingActionManager
 from core.assistant.project_command import ProjectCommandHandler
+from core.assistant.request_kinds import TurnRelationship
 from core.assistant.proposal_commands import ProposalCommandHandler
 from core.assistant.save_command import SaveCommandHandler
 from core.assistant.keep_command import KeepCommandHandler
@@ -228,6 +229,7 @@ class IrisApplication:
         self.watch_handler: CommandHandler = _NoopCommandHandler()
         self.permissions_handler: CommandHandler = _NoopCommandHandler()
         self.schedule_handler: CommandHandler = _NoopCommandHandler()
+        self.market_handler: CommandHandler = _NoopCommandHandler()
         self.backup_handler: CommandHandler = _NoopCommandHandler()
         self.changes_handler: CommandHandler = _NoopCommandHandler()
         self.stop_handler: CommandHandler = _NoopCommandHandler()
@@ -828,10 +830,14 @@ class IrisApplication:
                 ),
             ):
                 return self._build_response(status, cancel_event)
-            if self._should_route_to_topic_memory(stripped):
-                return self._respond_with_coordinator(stripped, cancel_event)
-            if self._should_prefer_coordinator_routing(stripped):
-                return self._respond_with_coordinator(stripped, cancel_event)
+            resolve_relationship = getattr(self.coordinator, "resolve_turn_relationship", None)
+            relationship = resolve_relationship(stripped, cancel_event) if callable(resolve_relationship) else TurnRelationship.UNKNOWN
+            if (
+                relationship.continues_topic
+                or self._should_route_to_topic_memory(stripped)
+                or self._should_prefer_coordinator_routing(stripped)
+            ):
+                return self._respond_with_coordinator(stripped, cancel_event, relationship)
             if self.intent_router.handle(stripped, self.state):
                 self._turn_route = "intent"
                 return self._build_response(status, cancel_event)
@@ -844,7 +850,7 @@ class IrisApplication:
             if self._handle_slash_command(self.project_handler, stripped, status, command_prefixes=("/project",)):
                 return self._build_response(status, cancel_event)
 
-            return self._respond_with_coordinator(stripped, cancel_event)
+            return self._respond_with_coordinator(stripped, cancel_event, relationship)
         except OllamaClientError as error:
             self._emit_message(MessageRole.ERROR, f"Assistant error: {error}")
             return self._build_response(IrisStatus.ERROR, cancel_event)
@@ -1364,18 +1370,23 @@ class IrisApplication:
             return response_text
         return f"{response_text.rstrip()}\n\nSaved to {creation.path}"
 
-    def _respond_with_coordinator(self, stripped: str, cancel_event: threading.Event | None) -> IrisResponse:
+    def _respond_with_coordinator(
+        self, stripped: str, cancel_event: threading.Event | None, relationship: TurnRelationship
+    ) -> IrisResponse:
         turn = self.coordinator.respond_detailed(
             stripped,
             project_id=self.state.get("active_project_id"),
             on_delta=self._emit_delta if self._active_event_handler is not None else None,
             cancel_event=cancel_event,
+            relationship=relationship,
         )
         self._last_coordinator_turn = turn
         response_text = self._capture_creation(stripped, turn)
         self._detail_type_override = "markdown"
         self._detail_content_override = response_text
         self._detail_title_override = self._derive_detail_title(stripped)
+        if turn.relationship.continues_topic:
+            self._detail_title_override = turn.topic_title or self._active_topic_title or "Supporting details"
         self._detail_metadata_override = {"render_operation": "replace_section"}
         general_knowledge = turn.general_knowledge
         if general_knowledge:
@@ -2032,7 +2043,7 @@ class IrisApplication:
         if self._active_topic_id is None or self._active_topic_title is None:
             return self._new_topic(proposed_title, relationship="new_topic")
 
-        if self._is_follow_up_message(message):
+        if turn is not None and turn.relationship.continues_topic:
             return TopicContext(id=self._active_topic_id, title=self._active_topic_title, relationship="continue")
 
         if self._is_related_topic(proposed_title, self._active_topic_title):
@@ -2088,27 +2099,6 @@ class IrisApplication:
         words = [word for word in re.split(r"\s+", cleaned) if word]
         clipped = " ".join(words[:4])
         return clipped[:1].upper() + clipped[1:]
-
-    def _is_follow_up_message(self, message: str) -> bool:
-        lowered = (message or "").strip().lower()
-        if not lowered:
-            return False
-        if lowered.startswith("now tell me about"):
-            return False
-        follow_up_prefixes = (
-            "tell me more",
-            "how does",
-            "what about",
-            "and ",
-            "also ",
-            "can you expand",
-            "why does",
-            "where does",
-            "when does",
-        )
-        if lowered.startswith(follow_up_prefixes):
-            return True
-        return bool(re.search(r"\b(it|its|that|those|them)\b", lowered))
 
     def _is_related_topic(self, candidate: str, active: str) -> bool:
         candidate_tokens = self._topic_tokens(candidate)

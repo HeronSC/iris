@@ -91,11 +91,20 @@ class TopicMemoryService:
     def get_topic(self, name_or_id: str) -> TopicRecord | None:
         return self.topics.find_topic(name_or_id)
 
-    def prepare_user_turn(self, conversation_id: str, conversation_title: str | None, user_message: str) -> PreparedMemoryContext:
+    def prepare_user_turn(
+        self,
+        conversation_id: str,
+        conversation_title: str | None,
+        user_message: str,
+        *,
+        continue_current_topic: bool = False,
+    ) -> PreparedMemoryContext:
         self.ensure_conversation(conversation_id, title=conversation_title)
         current_topic_id = self.conversations.get_current_topic_id(conversation_id)
         all_topics = self.topics.list_candidates()
-        selected_candidate, ranked = self.classifier.classify(user_message, all_topics, current_topic_id=current_topic_id)
+        selected_candidate, ranked = self.classifier.classify(
+            user_message, all_topics, current_topic_id=current_topic_id, continue_current_topic=continue_current_topic
+        )
 
         created = False
         if selected_candidate is None:

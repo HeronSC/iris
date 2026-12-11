@@ -19,7 +19,7 @@ export function createMotion(ctx) {
     return config.footLock !== false && p && !p.travel && !p.rootMotion && !p.alignTo;
   }
 
-  function startClip(name, clip, { loop, next = null, fade = motion.fade }) {
+  function startClip(name, clip, { loop, next = null, fade = motion.fade, from = 0 }) {
     const action = mixer.clipAction(clip);
     const previous = motion.current;
     action.reset();
@@ -28,6 +28,7 @@ export function createMotion(ctx) {
     action.timeScale = motion.speed;
     action.setEffectiveWeight(1);
     action.play();
+    if (from > 0) action.time = Math.min(from, clip.duration);
     actionStarted.set(action, clock.frame);
     travelLast.set(action, action.time);
     if (previous && previous !== action) {
